@@ -1,10 +1,10 @@
+function Dashboard({ user, projects, projectsLoading, onExploreProjects }) {
+  const statusColors = {
+    Planning: "bg-gradient-primary",
+    "In Progress": "bg-gradient-success",
+    Completed: "bg-gradient-info",
+  };
 
-function Dashboard({
-  user,
-  projects,
-  projectsLoading,
-  onExploreProjects,
-}) {
   return (
     <main className="dashboard-page">
       {/* Welcome Header */}
@@ -49,12 +49,18 @@ function Dashboard({
         ) : projects?.length > 0 ? (
           <div className="dashboard-projects-grid">
             {projects.slice(0, 3).map((project) => (
-              <div className="dashboard-project-card" key={project._id}>
+              <div
+                className="dashboard-project-card"
+                key={project._id}
+                onClick={() => onExploreProjects()}
+              >
                 <h3>{project.name}</h3>
-
-                <p>{project.description}</p>
-
-                <span className={`project-status status-${project.status?.toLowerCase().replace(/\s+/g, "-")}`}>
+                <p>
+                  {project.description || "No description available."}
+                </p>
+                <span
+                  className={`project-status status-${project.status?.toLowerCase().replace(/\s+/g, "-")}`}
+                >
                   {project.status}
                 </span>
               </div>

@@ -1,7 +1,13 @@
 import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import FileStorage from "./FileStorage";
+import Invitations from "./Invitations";
+import Analytics from "./Analytics";
+import PublicSharing from "./PublicSharing";
+import { API_URL, parseJsonResponse } from "../utils/api";
 
 function Projects({
+  user,
   projects = [],
   projectName,
   setProjectName,
@@ -11,6 +17,7 @@ function Projects({
   setProjectStatus,
   handleCreateProject,
   projectsLoading,
+  projectSaving,
   projectMessage,
   handleEditClick,
   handleDeleteProject,
@@ -22,6 +29,9 @@ function Projects({
   onBackToDashboard,
   onOpenNotes,
   onOpenProjectNotes,
+  onSelectProject,
+  onFetchNotes,
+  onRefreshProjects,
   onLogout,
   selectedProject: notesProject,
   notes = [],
@@ -44,10 +54,48 @@ function Projects({
   const [showCreateForm, setShowCreateForm] = useState(false);
   const [selectedProjectId, setSelectedProjectId] = useState(null);
 
+  // Invitations state
+  const [invitations, setInvitations] = useState([]);
+  const [sentInvitations, setSentInvitations] = useState([]);
+  const [invitationsLoading, setInvitationsLoading] = useState(false);
+  const [invitationActionLoading, setInvitationActionLoading] = useState(null);
+  const [invitationsMessage, setInvitationsMessage] = useState("");
+
+  // Analytics state
+  const [analytics, setAnalytics] = useState(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsMessage, setAnalyticsMessage] = useState("");
+
+  // Members state
+  const [members, setMembers] = useState([]);
+  const [membersLoading, setMembersLoading] = useState(false);
+  const [membersMessage, setMembersMessage] = useState("");
+
+  // Invite member dialog state
+  const [inviteDialogOpen, setInviteDialogOpen] = useState(false);
+  const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteRole, setInviteRole] = useState("Member");
+  const [inviting, setInviting] = useState(false);
+  const [inviteError, setInviteError] = useState("");
+
+  // Sharing state
+  const [shareInfo, setShareInfo] = useState(null);
+  const [shareLoading, setShareLoading] = useState(false);
+  const [shareMessage, setShareMessage] = useState("");
+
   const selectedProject =
     projects.find((project) => project._id === selectedProjectId) ||
     projects[0] ||
     null;
+
+  const ownerId =
+    typeof selectedProject?.createdBy === "object"
+      ? selectedProject?.createdBy?._id
+      : selectedProject?.createdBy;
+  const currentUserId = user?.id || user?._id;
+  const isCurrentUserOwner = Boolean(
+    currentUserId && ownerId && ownerId.toString() === currentUserId.toString()
+  );
 
   useEffect(() => {
     if (!projects.length) {
@@ -64,9 +112,366 @@ function Projects({
     }
   }, [projects, selectedProjectId]);
 
+  useEffect(() => {
+    if (onSelectProject) {
+      onSelectProject(selectedProject);
+    }
+  }, [selectedProject?._id]);
+
+  useEffect(() => {
+    fetchInvitations();
+  }, []);
+
+  useEffect(() => {
+    fetchAnalytics();
+    fetchMembers();
+    fetchShareInfo();
+    if (activeSection === "notes" && selectedProject?._id && onFetchNotes) {
+      onFetchNotes(selectedProject._id);
+    }
+  }, [selectedProject?._id]);
+
+  useEffect(() => {
+    if (activeSection === "notes" && selectedProject?._id && onFetchNotes) {
+      onFetchNotes(selectedProject._id);
+    } else if (activeSection === "analytics" && selectedProject?._id) {
+      fetchAnalytics();
+    } else if (activeSection === "invitations") {
+      fetchInvitations();
+    } else if (activeSection === "sharing" && selectedProject?._id) {
+      fetchShareInfo();
+    }
+  }, [activeSection]);
+
+  async function fetchInvitations() {
+    const token = localStorage.getItem("collabsphereToken");
+    if (!token) return;
+
+    setInvitationsLoading(true);
+    setInvitationsMessage("");
+
+    try {
+      const [receivedResponse, sentResponse] = await Promise.all([
+        fetch(`${API_URL}/api/invitations?type=received`, {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+        fetch(`${API_URL}/api/invitations?type=sent`, {
+          headers: { Authorization: `Bearer ${token}` },
+        }),
+      ]);
+
+      const receivedData = await parseJsonResponse(receivedResponse);
+      const sentData = await parseJsonResponse(sentResponse);
+
+      if (!receivedResponse.ok) {
+        throw new Error(receivedData.message || "Unable to load invitations.");
+      }
+      if (!sentResponse.ok) {
+        throw new Error(sentData.message || "Unable to load sent invitations.");
+      }
+
+      setInvitations(receivedData.invitations || []);
+      setSentInvitations(sentData.invitations || []);
+    } catch (error) {
+      console.error("Invitations error:", error.message);
+      setInvitationsMessage(error.message || "Unable to load invitations.");
+    } finally {
+      setInvitationsLoading(false);
+    }
+  }
+
+  async function handleRespondToInvitation(invitationId, action) {
+    const token = localStorage.getItem("collabsphereToken");
+    if (!token) return;
+
+    setInvitationActionLoading(invitationId);
+    setInvitationsMessage("");
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/invitations/${invitationId}/respond`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ action }),
+        }
+      );
+
+      const data = await parseJsonResponse(response);
+
+      if (!response.ok) {
+        throw new Error(data.message || `Unable to ${action} invitation.`);
+      }
+
+      setInvitationsMessage(`Invitation ${action}ed successfully.`);
+      await fetchInvitations();
+      if (action === "accept" && onRefreshProjects) {
+        await onRefreshProjects();
+      }
+    } catch (error) {
+      setInvitationsMessage(error.message || `Unable to ${action} invitation.`);
+    } finally {
+      setInvitationActionLoading(null);
+    }
+  }
+
+  async function handleRevokeInvitation(invitationId) {
+    const confirmed = window.confirm(
+      "Are you sure you want to revoke this pending invitation?"
+    );
+    if (!confirmed) return;
+
+    const token = localStorage.getItem("collabsphereToken");
+    if (!token) return;
+
+    setInvitationActionLoading(invitationId);
+    setInvitationsMessage("");
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/invitations/${invitationId}`,
+        {
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${token}`,
+          },
+        }
+      );
+
+      const data = await parseJsonResponse(response);
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to revoke invitation.");
+      }
+
+      setInvitationsMessage("Invitation revoked successfully.");
+      await fetchInvitations();
+    } catch (error) {
+      setInvitationsMessage(error.message || "Unable to revoke invitation.");
+    } finally {
+      setInvitationActionLoading(null);
+    }
+  }
+
+  async function fetchAnalytics() {
+    if (!selectedProject?._id) {
+      setAnalytics(null);
+      return;
+    }
+
+    const token = localStorage.getItem("collabsphereToken");
+    if (!token) return;
+
+    setAnalyticsLoading(true);
+    setAnalyticsMessage("");
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/projects/${selectedProject._id}/analytics`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+
+      const data = await parseJsonResponse(response);
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to load analytics.");
+      }
+
+      setAnalytics(data.analytics || null);
+    } catch (error) {
+      console.error("Analytics error:", error.message);
+      setAnalyticsMessage(error.message || "Unable to load analytics.");
+    } finally {
+      setAnalyticsLoading(false);
+    }
+  }
+
+  async function fetchMembers() {
+    if (!selectedProject?._id) {
+      setMembers([]);
+      return;
+    }
+
+    const token = localStorage.getItem("collabsphereToken");
+    if (!token) return;
+
+    setMembersLoading(true);
+    setMembersMessage("");
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/projects/${selectedProject._id}/members`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+
+      const data = await parseJsonResponse(response);
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to load members.");
+      }
+
+      setMembers(data.members || []);
+    } catch (error) {
+      console.error("Members error:", error.message);
+      setMembersMessage(error.message || "Unable to load members.");
+    } finally {
+      setMembersLoading(false);
+    }
+  }
+
+  async function handleInviteMember(event) {
+    event.preventDefault();
+
+    if (!selectedProject?._id) return;
+
+    const email = inviteEmail.trim();
+    if (!email) {
+      setInviteError("Email is required.");
+      return;
+    }
+
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+      setInviteError("Please enter a valid email address.");
+      return;
+    }
+
+    const token = localStorage.getItem("collabsphereToken");
+    if (!token) return;
+
+    setInviting(true);
+    setInviteError("");
+    setMembersMessage("");
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/projects/${selectedProject._id}/invitations`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ email, role: inviteRole }),
+        }
+      );
+
+      const data = await parseJsonResponse(response);
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to send invitation.");
+      }
+
+      setInviteDialogOpen(false);
+      setInviteEmail("");
+      setInviteRole("Member");
+      setInviteError("");
+      setMembersMessage(`Invitation sent to ${email}.`);
+      await fetchMembers();
+      await fetchInvitations();
+    } catch (error) {
+      setInviteError(error.message || "Unable to send invitation.");
+    } finally {
+      setInviting(false);
+    }
+  }
+
+  async function fetchShareInfo() {
+    if (!selectedProject?._id) {
+      setShareInfo(null);
+      return;
+    }
+
+    const token = localStorage.getItem("collabsphereToken");
+    if (!token) return;
+
+    setShareLoading(true);
+    setShareMessage("");
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/projects/${selectedProject._id}`,
+        {
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      );
+
+      const data = await parseJsonResponse(response);
+
+      if (response.ok && data.project) {
+        setShareInfo({
+          isPublic: Boolean(data.project.isPublic),
+          shareToken: data.project.shareToken || null,
+        });
+      } else {
+        setShareInfo({
+          isPublic: Boolean(selectedProject.isPublic),
+          shareToken: selectedProject.shareToken || null,
+        });
+      }
+    } catch (error) {
+      console.error("Share info error:", error.message);
+      setShareMessage(error.message || "Unable to load sharing settings.");
+    } finally {
+      setShareLoading(false);
+    }
+  }
+
+  async function handleToggleSharing() {
+    if (!selectedProject?._id || !shareInfo) return;
+
+    const token = localStorage.getItem("collabsphereToken");
+    if (!token) return;
+
+    setShareLoading(true);
+    setShareMessage("");
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/projects/${selectedProject._id}/share`,
+        {
+          method: "PATCH",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ isPublic: !shareInfo.isPublic }),
+        }
+      );
+
+      const data = await parseJsonResponse(response);
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to toggle sharing.");
+      }
+
+      setShareInfo({
+        isPublic: Boolean(data.project?.isPublic),
+        shareToken: data.project?.shareToken || null,
+      });
+      setShareMessage(
+        `Public sharing ${data.project?.isPublic ? "enabled" : "disabled"}.`
+      );
+      if (onRefreshProjects) {
+        await onRefreshProjects();
+      }
+    } catch (error) {
+      setShareMessage(error.message || "Unable to toggle sharing.");
+    } finally {
+      setShareLoading(false);
+    }
+  }
+
   const navigation = [
     { id: "overview", label: "Overview & Team", icon: "◫" },
     { id: "notes", label: "Markdown Notes", icon: "▤" },
+    { id: "invitations", label: "Invitations", icon: "📨" },
     { id: "files", label: "File Storage", icon: "▣" },
     { id: "analytics", label: "Contribution Analytics", icon: "▥" },
     { id: "sharing", label: "Public Sharing & AI README", icon: "✧" },
@@ -80,8 +485,11 @@ function Projects({
     setShowCreateForm(false);
   };
 
-  const submitCreateProject = (event) => {
-    handleCreateProject(event);
+  const submitCreateProject = async (event) => {
+    const created = await handleCreateProject(event);
+    if (created) {
+      setShowCreateForm(false);
+    }
   };
 
   const renderProjectCard = (project) => (
@@ -95,11 +503,12 @@ function Projects({
         type="button"
         className="workspace-project-info"
         onClick={() => {
-        setActiveSection(item.id);
-
-        if (item.id === "notes" && selectedProject) {
-          onOpenProjectNotes(selectedProject);
-        }
+        setSelectedProjectId(project._id);
+        setActiveSection("overview");
+        setNoteTitle("");
+        setNoteContent("");
+        setEditingNoteId(null);
+        setNoteMessage("");
       }}
         aria-label={`Select project ${project.name}`}
       >
@@ -258,6 +667,11 @@ function Projects({
           >
             <span>{item.icon}</span>
             {item.label}
+            {item.id === "invitations" && invitations.length > 0 && (
+              <span className="project-count" style={{ marginLeft: "auto", padding: "2px 8px", fontSize: "11px" }}>
+                {invitations.length}
+              </span>
+            )}
           </button>
         ))}
 
@@ -297,14 +711,6 @@ function Projects({
       onClick={onBackToDashboard}
     >
       ← Back to Dashboard
-    </button>
-
-    <button
-      type="button"
-      className="edit-button"
-      onClick={onOpenNotes}
-    >
-      Notes
     </button>
 
     <button
@@ -411,9 +817,9 @@ function Projects({
 
                   <button
                     type="submit"
-                    disabled={projectsLoading}
+                    disabled={projectSaving}
                   >
-                    {projectsLoading
+                    {projectSaving
                       ? "Creating..."
                       : "Create Project"}
                   </button>
@@ -470,58 +876,18 @@ function Projects({
                       "No project description available."}
                   </p>
 
-                  <h3 className="overview-heading">
-                    Overview & Team
-                  </h3>
-
-                  <div className="overview-feature-grid">
-                    <button
-                      type="button"
-                      className="overview-feature"
-                      onClick={() => setActiveSection("notes")}
-                    >
-                      <span>▤</span>
-                      <div>
-                        <h4>Markdown Notes</h4>
-                        <p>Project documentation</p>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="overview-feature"
-                      onClick={() => setActiveSection("files")}
-                    >
-                      <span>▣</span>
-                      <div>
-                        <h4>File Storage</h4>
-                        <p>Project files and resources</p>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="overview-feature"
-                      onClick={() => setActiveSection("analytics")}
-                    >
-                      <span>▥</span>
-                      <div>
-                        <h4>Contribution Analytics</h4>
-                        <p>Team activity overview</p>
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      className="overview-feature"
-                      onClick={() => setActiveSection("sharing")}
-                    >
-                      <span>✧</span>
-                      <div>
-                        <h4>Public Sharing & AI README</h4>
-                        <p>Share and document your project</p>
-                      </div>
-                    </button>
+                  <div className="selected-project-meta-row">
+                    <span>
+                      Members: <strong>{members.length}</strong>
+                    </span>
+                    {selectedProject?.createdAt && (
+                      <span>
+                        Created:{" "}
+                        <strong>
+                          {new Date(selectedProject.createdAt).toLocaleDateString()}
+                        </strong>
+                      </span>
+                    )}
                   </div>
                 </section>
 
@@ -561,16 +927,147 @@ function Projects({
                     <button
                       type="button"
                       className="invite-member-btn"
-                      disabled
-                      title="Member invitation integration is not connected yet"
+                      onClick={() => {
+                        setInviteDialogOpen(true);
+                        setInviteError("");
+                        setMembersMessage("");
+                      }}
                     >
-                      + Invite Teammate
+                      + Invite Member
                     </button>
                   </div>
 
-                  <div className="members-placeholder">
-                    Member information is not currently available
-                    through the Projects component.
+                  {membersMessage && (
+                    <p className="invite-message" role="status">
+                      {membersMessage}
+                    </p>
+                  )}
+
+                  {membersLoading ? (
+                    <p className="workspace-empty">Loading members...</p>
+                  ) : members.length === 0 ? (
+                    <p className="workspace-empty">
+                      No members found for this project.
+                    </p>
+                  ) : (
+                    <div className="workspace-project-list">
+                      {members.map((member) => (
+                        <article
+                          className="workspace-project-card"
+                          key={member.user}
+                        >
+                          <div className="workspace-project-text">
+                            <div style={{ display: "flex", alignItems: "center", gap: "8px" }}>
+                              <strong>{member.name}</strong>
+                              {member.isOwner && (
+                                <span
+                                  style={{
+                                    fontSize: "11px",
+                                    padding: "2px 6px",
+                                    borderRadius: "4px",
+                                    background: "#e7f5ee",
+                                    color: "#1d6a35",
+                                    border: "1px solid #a8e6cf",
+                                  }}
+                                >
+                                  Owner
+                                </span>
+                              )}
+                            </div>
+                            <span>{member.email}</span>
+                            <span>
+                              Role: <strong>{member.role}</strong>
+                            </span>
+                          </div>
+                        </article>
+                      ))}
+                    </div>
+                  )}
+
+                  <div
+                    className="create-project-overlay"
+                    style={{ display: inviteDialogOpen ? "grid" : "none" }}
+                    onMouseDown={(event) => {
+                      if (event.target === event.currentTarget) {
+                        setInviteDialogOpen(false);
+                      }
+                    }}
+                  >
+                    <section
+                      className="create-project-modal"
+                      role="dialog"
+                      aria-modal="true"
+                      aria-labelledby="invite-member-title"
+                    >
+                      <div className="modal-heading">
+                        <div>
+                          <h2 id="invite-member-title">Invite Member</h2>
+                          <p>
+                            Invite a registered user to join{" "}
+                            <strong>{selectedProject?.name || "this project"}</strong>.
+                          </p>
+                        </div>
+
+                        <button
+                          type="button"
+                          className="modal-close-btn"
+                          onClick={() => setInviteDialogOpen(false)}
+                          aria-label="Close invite dialog"
+                        >
+                          ×
+                        </button>
+                      </div>
+
+                      <form onSubmit={handleInviteMember}>
+                        <label htmlFor="invite-member-email">
+                          Email Address
+                        </label>
+                        <input
+                          id="invite-member-email"
+                          type="email"
+                          value={inviteEmail}
+                          onChange={(event) => setInviteEmail(event.target.value)}
+                          placeholder="teammate@example.com"
+                          required
+                          autoComplete="email"
+                        />
+
+                        <label htmlFor="invite-member-role">
+                          Role
+                        </label>
+                        <select
+                          id="invite-member-role"
+                          value={inviteRole}
+                          onChange={(event) => setInviteRole(event.target.value)}
+                        >
+                          <option value="Member">Member</option>
+                          <option value="Admin">Admin</option>
+                        </select>
+
+                        {inviteError && (
+                          <p className="project-form-message error-text">
+                            {inviteError}
+                          </p>
+                        )}
+
+                        <div className="create-form-actions">
+                          <button
+                            type="button"
+                            className="cancel-btn"
+                            onClick={() => setInviteDialogOpen(false)}
+                          >
+                            Cancel
+                          </button>
+
+                          <button
+                            type="submit"
+                            disabled={inviting}
+                          >
+                            {inviting ? "Sending..." : "Send Invitation"}
+                          </button>
+                        </div>
+                      </form>
+                    </section>
                   </div>
                 </section>
               </>
@@ -585,7 +1082,7 @@ function Projects({
       <div className="section-title-row">
         <div>
           <p className="section-eyebrow">PROJECT DOCUMENTATION</p>
-          <h2>{notesProject?.name} — Markdown Notes</h2>
+          <h2>{selectedProject?.name || notesProject?.name || "Project"} — Markdown Notes</h2>
           <p>Create and manage your project notes.</p>
         </div>
       </div>
@@ -683,40 +1180,58 @@ function Projects({
           ))
         )}
       </div>
-
-      <button
-        type="button"
-        className="back-to-overview-btn"
-        onClick={() => setActiveSection("overview")}
-      >
-        Back to Overview
-      </button>
     </section>
   </div>
 )}
 
 {activeSection !== "overview" && activeSection !== "notes" && (
   <div className="workspace-content">
-    <div className="tool-placeholder">
-      <div className="empty-state-icon">
-        {activeNavigation?.icon}
+    {activeSection === "files" ? (
+      <FileStorage
+        projects={projects}
+        selectedProject={selectedProject}
+        onLogout={onLogout}
+      />
+    ) : activeSection === "invitations" ? (
+      <Invitations
+        invitations={invitations}
+        sentInvitations={sentInvitations}
+        invitationsLoading={invitationsLoading}
+        sentInvitationsLoading={invitationsLoading}
+        invitationActionLoading={invitationActionLoading}
+        invitationMessage={invitationsMessage}
+        handleRespondToInvitation={handleRespondToInvitation}
+        handleRevokeInvitation={handleRevokeInvitation}
+      />
+    ) : activeSection === "analytics" ? (
+      <Analytics
+        project={selectedProject}
+        analytics={analytics}
+        analyticsLoading={analyticsLoading}
+        analyticsMessage={analyticsMessage}
+      />
+    ) : activeSection === "sharing" ? (
+      <PublicSharing
+        project={selectedProject}
+        shareInfo={shareInfo}
+        shareLoading={shareLoading}
+        shareMessage={shareMessage}
+        isOwner={isCurrentUserOwner}
+        onToggleSharing={handleToggleSharing}
+      />
+    ) : (
+      <div className="tool-placeholder">
+        <div className="empty-state-icon">
+          {activeNavigation?.icon}
+        </div>
+
+        <h2>{activeNavigation?.label}</h2>
+
+        <p>
+          Select a project tool from the sidebar to get started.
+        </p>
       </div>
-
-      <h2>{activeNavigation?.label}</h2>
-
-      <p>
-        This section is available in the workspace navigation,
-        but its data and backend integration have not been implemented yet.
-      </p>
-
-      <button
-        type="button"
-        className="back-to-overview-btn"
-        onClick={() => setActiveSection("overview")}
-      >
-        Back to Overview
-      </button>
-    </div>
+    )}
   </div>
 )}
 

@@ -2,8 +2,7 @@ import { useEffect, useState } from "react";
 import "./App.css";
 import Projects from "./pages/Projects";
 import Dashboard from "./pages/Dashboard";
-
-const API_URL = "http://localhost:5000";
+import { API_URL, parseJsonResponse } from "./utils/api";
 
 function App() {
   const [backendStatus, setBackendStatus] = useState("Checking...");
@@ -51,6 +50,16 @@ const [editingNoteId, setEditingNoteId] = useState(null);
     status: "Planning",
   });
 
+  // Public share view state (/share/:shareToken)
+  const sharePathMatch =
+    typeof window !== "undefined"
+      ? window.location.pathname.match(/^\/share\/([^/]+)$/)
+      : null;
+  const shareTokenFromUrl = sharePathMatch ? sharePathMatch[1] : null;
+  const [sharedProject, setSharedProject] = useState(null);
+  const [sharedProjectLoading, setSharedProjectLoading] = useState(Boolean(shareTokenFromUrl));
+  const [sharedProjectError, setSharedProjectError] = useState("");
+
   const handleLogout = () => {
   localStorage.removeItem("collabsphereToken");
 
@@ -89,7 +98,7 @@ const [editingNoteId, setEditingNoteId] = useState(null);
         if (!response.ok) {
           throw new Error("Backend request failed");
         }
-        return response.json();
+        return parseJsonResponse(response);
       })
       .then((data) => setBackendStatus(data.message))
       .catch(() => setBackendStatus("Backend unavailable"));
@@ -119,7 +128,7 @@ const [editingNoteId, setEditingNoteId] = useState(null);
           },
         });
 
-        const data = await response.json();
+        const data = await parseJsonResponse(response);
 
         if (!response.ok) {
           throw new Error(data.message || "Unable to load profile.");
@@ -141,8 +150,32 @@ const [editingNoteId, setEditingNoteId] = useState(null);
     fetchProfile();
   }, [loggedIn]);
 
-  // Fetch projects belonging to the logged-in user
+  // Fetch publicly shared project if visiting /share/:shareToken
   useEffect(() => {
+    if (!shareTokenFromUrl) return;
+
+    async function fetchSharedProject() {
+      setSharedProjectLoading(true);
+      setSharedProjectError("");
+      try {
+        const response = await fetch(`${API_URL}/api/projects/share/${shareTokenFromUrl}`);
+        const data = await parseJsonResponse(response);
+        if (!response.ok) {
+          throw new Error(data.message || "Shared project not found or not public.");
+        }
+        setSharedProject(data.project);
+      } catch (error) {
+        setSharedProjectError(error.message || "Unable to load shared project.");
+      } finally {
+        setSharedProjectLoading(false);
+      }
+    }
+
+    fetchSharedProject();
+  }, [shareTokenFromUrl]);
+
+  // Fetch projects belonging to the logged-in user
+  async function fetchProjects() {
     if (!loggedIn) {
       setProjects([]);
       return;
@@ -155,32 +188,32 @@ const [editingNoteId, setEditingNoteId] = useState(null);
       return;
     }
 
-    async function fetchProjects() {
-      setProjectsLoading(true);
-      setProjectMessage("");
+    setProjectsLoading(true);
+    setProjectMessage("");
 
-      try {
-        const response = await fetch(`${API_URL}/api/projects`, {
-          headers: {
-            Authorization: `Bearer ${token}`,
-          },
-        });
+    try {
+      const response = await fetch(`${API_URL}/api/projects`, {
+        headers: {
+          Authorization: `Bearer ${token}`,
+        },
+      });
 
-        const data = await response.json();
+      const data = await parseJsonResponse(response);
 
-        if (!response.ok) {
-          throw new Error(data.message || "Unable to load projects.");
-        }
-
-        setProjects(data.projects || []);
-      } catch (error) {
-        console.error("Projects error:", error.message);
-        setProjectMessage(error.message);
-      } finally {
-        setProjectsLoading(false);
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to load projects.");
       }
-    }
 
+      setProjects(data.projects || []);
+    } catch (error) {
+      console.error("Projects error:", error.message);
+      setProjectMessage(error.message);
+    } finally {
+      setProjectsLoading(false);
+    }
+  }
+
+  useEffect(() => {
     fetchProjects();
   }, [loggedIn]);
 
@@ -212,7 +245,7 @@ async function fetchNotes(projectId) {
       }
     );
 
-    const data = await response.json();
+    const data = await parseJsonResponse(response);
 
     if (!response.ok) {
       throw new Error(data.message || "Unable to load notes.");
@@ -280,7 +313,7 @@ async function handleCreateNote(event) {
       }
     );
 
-    const data = await response.json();
+    const data = await parseJsonResponse(response);
 
     if (!response.ok) {
       throw new Error(data.message || "Unable to create note.");
@@ -326,7 +359,7 @@ async function handleUpdateNote(event) {
       }
     );
 
-    const data = await response.json();
+    const data = await parseJsonResponse(response);
 
     if (!response.ok) {
       throw new Error(data.message || "Unable to update note.");
@@ -374,7 +407,7 @@ async function handleDeleteNote(noteId) {
       }
     );
 
-    const data = await response.json();
+    const data = await parseJsonResponse(response);
 
     if (!response.ok) {
       throw new Error(data.message || "Unable to delete note.");
@@ -464,7 +497,7 @@ async function handleDeleteNote(noteId) {
         ),
       });
 
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
 
       if (!response.ok) {
         throw new Error(data.message || "Something went wrong.");
@@ -527,7 +560,7 @@ async function handleDeleteNote(noteId) {
         }),
       });
 
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
 
       if (!response.ok) {
         throw new Error(data.message || "Unable to create project.");
@@ -542,9 +575,11 @@ async function handleDeleteNote(noteId) {
       setProjectDescription("");
       setProjectStatus("Planning");
       setProjectMessage("Project created successfully!");
+      return true;
     } catch (error) {
       console.error("Create project error:", error.message);
       setProjectMessage(error.message);
+      return false;
     } finally {
       setProjectSaving(false);
     }
@@ -585,7 +620,7 @@ async function handleDeleteNote(noteId) {
         },
       });
 
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
 
       if (!response.ok) {
         throw new Error(data.message || "Failed to delete project.");
@@ -639,7 +674,7 @@ async function handleDeleteNote(noteId) {
         }
       );
 
-      const data = await response.json();
+      const data = await parseJsonResponse(response);
 
       if (!response.ok) {
         throw new Error(data.message || "Unable to update project.");
@@ -660,11 +695,59 @@ async function handleDeleteNote(noteId) {
   }
 
 
+// Public shared project view (/share/:shareToken)
+if (shareTokenFromUrl) {
+  return (
+    <div className="app">
+      <nav className="navbar">
+        <a className="logo" href="/">
+          <span className="logo-icon">C</span>
+          CollabSphere
+        </a>
+        <a className="secondary-btn" href="/">
+          Go to CollabSphere
+        </a>
+      </nav>
+
+      <main className="workspace-page" style={{ paddingTop: "32px" }}>
+        {sharedProjectLoading ? (
+          <div className="loading-state">Loading shared project...</div>
+        ) : sharedProjectError ? (
+          <div className="error-state">{sharedProjectError}</div>
+        ) : sharedProject ? (
+          <section className="selected-project-section">
+            <div className="section-title-row">
+              <div>
+                <p className="section-eyebrow">PUBLICLY SHARED PROJECT</p>
+                <h2>{sharedProject.name}</h2>
+              </div>
+              <span
+                className={`project-status status-${(sharedProject.status || "Planning")
+                  .toLowerCase()
+                  .replace(/\s+/g, "-")}`}
+              >
+                {sharedProject.status || "Planning"}
+              </span>
+            </div>
+            <p className="selected-project-description">
+              {sharedProject.description || "No description available."}
+            </p>
+            <p style={{ fontSize: "13px", color: "#77718a", marginTop: "12px" }}>
+              Created: {sharedProject.createdAt ? new Date(sharedProject.createdAt).toLocaleDateString() : "Unknown"}
+            </p>
+          </section>
+        ) : null}
+      </main>
+    </div>
+  );
+}
+
 // Projects page
 if (loggedIn && showProjectsPage) {
   return (
     <div className="app">
       <Projects
+        user={user}
         projects={projects}
         projectName={projectName}
         setProjectName={setProjectName}
@@ -674,6 +757,7 @@ if (loggedIn && showProjectsPage) {
         setProjectStatus={setProjectStatus}
         handleCreateProject={handleCreateProject}
         projectsLoading={projectsLoading}
+        projectSaving={projectSaving}
         projectMessage={projectMessage}
         handleEditClick={handleEditClick}
         handleDeleteProject={handleDeleteProject}
@@ -687,11 +771,12 @@ if (loggedIn && showProjectsPage) {
           setShowProjectsPage(false);
           setShowNotesPage(true);
         }}
-
         onOpenProjectNotes={(project) => {
           openNotes(project);
         }}
-
+        onSelectProject={setSelectedProject}
+        onFetchNotes={fetchNotes}
+        onRefreshProjects={fetchProjects}
         selectedProject={selectedProject}
         notes={notes}
         notesLoading={notesLoading}

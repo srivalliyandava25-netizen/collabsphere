@@ -20,6 +20,14 @@ const projectSchema = new mongoose.Schema(
       enum: ["Planning", "In Progress", "Completed"],
       default: "Planning",
     },
+    isPublic: {
+      type: Boolean,
+      default: false,
+    },
+    shareToken: {
+      type: String,
+      default: null,
+    },
     createdBy: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

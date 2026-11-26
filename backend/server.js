@@ -4,11 +4,16 @@ const cors = require("cors");
 const mongoose = require("mongoose");
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
+const fs = require("fs");
+const path = require("path");
 const User = require("./models/User");
 const Project = require("./models/Project");
 const Note = require("./models/Note");
+const File = require("./models/File");
+const Invitation = require("./models/Invitation");
+const Task = require("./models/Task");
 
-require("dotenv").config();
+require("dotenv").config({ path: path.join(__dirname, ".env") });
 
 function authenticateToken(req, res, next) {
   const authHeader = req.headers.authorization;
@@ -34,12 +39,140 @@ function authenticateToken(req, res, next) {
   }
 }
 
+function checkProjectAccess(project, userId) {
+  if (!project) return false;
+  return (
+    project.createdBy.toString() === userId.toString() ||
+    project.members.some((member) => member.user.toString() === userId.toString())
+  );
+}
+
+function fileTypeFromMime(mimetype, originalName = "") {
+  const ext = path.extname(originalName).toLowerCase();
+  if (mimetype.startsWith("image/") || [".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"].includes(ext)) {
+    return "image";
+  }
+  if (
+    mimetype === "application/pdf" ||
+    mimetype.includes("word") ||
+    mimetype.includes("document") ||
+    mimetype.includes("spreadsheet") ||
+    mimetype.includes("presentation") ||
+    mimetype === "text/csv" ||
+    mimetype === "application/rtf" ||
+    [".pdf", ".doc", ".docx", ".odt", ".xls", ".xlsx", ".ppt", ".pptx", ".csv", ".rtf"].includes(ext)
+  ) {
+    return "document";
+  }
+  if (
+    mimetype.startsWith("text/") ||
+    mimetype.includes("javascript") ||
+    mimetype.includes("json") ||
+    mimetype.includes("xml") ||
+    mimetype.includes("java") ||
+    mimetype.includes("python") ||
+    [".js", ".jsx", ".ts", ".tsx", ".py", ".java", ".go", ".c", ".h", ".cpp", ".css", ".html", ".md", ".json", ".xml", ".txt"].includes(ext)
+  ) {
+    return "code";
+  }
+  return "other";
+}
+
 const app = express();
 const PORT = process.env.PORT || 5000;
 
 
-app.use(cors());
-app.use(express.json());
+const corsOrigins = process.env.CORS_ORIGIN
+  ? process.env.CORS_ORIGIN.split(",").map((origin) => origin.trim()).filter(Boolean)
+  : true;
+
+app.use(
+  cors({
+    origin: corsOrigins,
+    credentials: true,
+  })
+);
+app.use(express.json({ limit: "50mb" }));
+
+const multer = require("multer");
+
+// Configure storage - files are stored locally under backend/uploads and served statically
+const uploadDir = path.join(__dirname, "uploads");
+fs.mkdirSync(uploadDir, { recursive: true });
+
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    cb(null, uploadDir);
+  },
+  filename: (req, file, cb) => {
+    const unique = `${Date.now()}-${Math.round(Math.random() * 1e9)}`;
+    const safeOriginal = file.originalname.replace(/\s+/g, "_");
+    cb(null, `${unique}-${safeOriginal}`);
+  },
+});
+
+// File filter for supported types (supports both MIME types and extensions)
+const ALLOWED_EXTENSIONS = new Set([
+  ".js", ".jsx", ".ts", ".tsx", ".py", ".java", ".go", ".c", ".h", ".cpp",
+  ".css", ".html", ".md", ".json", ".xml", ".txt", ".csv", ".rtf",
+  ".pdf", ".doc", ".docx", ".odt", ".xls", ".xlsx", ".ppt", ".pptx",
+  ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg",
+]);
+
+const ALLOWED_MIME_TYPES = new Set([
+  "text/javascript",
+  "text/typescript",
+  "text/python",
+  "text/x-python",
+  "text/xml",
+  "text/x-java",
+  "text/x-java-source",
+  "text/x-go",
+  "text/x-c",
+  "text/x-c++src",
+  "text/plain",
+  "text/markdown",
+  "text/css",
+  "text/html",
+  "text/csv",
+  "application/javascript",
+  "application/typescript",
+  "application/json",
+  "application/xml",
+  "application/pdf",
+  "application/rtf",
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+  "image/svg+xml",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.oasis.opendocument.text",
+  "application/vnd.ms-excel",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.ms-powerpoint",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+]);
+
+const fileFilter = (req, file, cb) => {
+  const ext = path.extname(file.originalname || "").toLowerCase();
+  if (ALLOWED_MIME_TYPES.has(file.mimetype) || ALLOWED_EXTENSIONS.has(ext)) {
+    cb(null, true);
+  } else {
+    const err = new Error("Unsupported file type. Allowed: code, images, PDF, and office documents.");
+    err.code = "INVALID_FILE_TYPE";
+    cb(err, false);
+  }
+};
+
+const upload = multer({
+  storage,
+  fileFilter,
+  limits: { fileSize: 10 * 1024 * 1024 },
+});
+
+app.use("/uploads", express.static(uploadDir));
 
 
 app.get("/", (req, res) => {
@@ -577,13 +710,44 @@ app.get("/api/projects", authenticateToken, async (req, res) => {
   }
 });
 
+// Get a single project by ID (for members/owner)
+app.get("/api/projects/:projectId", authenticateToken, async (req, res) => {
+  try {
+    const project = await Project.findById(req.params.projectId);
+    if (!project) {
+      return res.status(404).json({
+        success: false,
+        message: "Project not found.",
+      });
+    }
+
+    if (!checkProjectAccess(project, req.userId)) {
+      return res.status(403).json({
+        success: false,
+        message: "You are not a member of this project.",
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      project,
+    });
+  } catch (error) {
+    console.error("Fetch project error:", error.message);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to fetch project.",
+    });
+  }
+});
+
 
 app.post(
   "/api/projects/:projectId/invite",
   authenticateToken,
   async (req, res) => {
     try {
-      const { email } = req.body;
+      const { email, role } = req.body;
 
       
 
@@ -703,6 +867,1067 @@ app.delete("/api/projects/:projectId", authenticateToken, async (req, res) => {
     console.error("Delete project error:", error.message);
     return res.status(500).json({ message: "Unable to delete project." });
   }
+});
+
+// List all invitations for the logged-in user across all projects
+app.get("/api/invitations", authenticateToken, async (req, res) => {
+  try {
+    const { type = "received" } = req.query;
+
+    const filter =
+      type === "sent"
+        ? { invitedBy: req.userId }
+        : { invitedUser: req.userId, status: { $in: ["Pending", "pending"] } };
+
+    const invitations = await Invitation.find(filter)
+      .populate("project", "name description status")
+      .populate("invitedBy", "name email")
+      .populate("invitedUser", "name email")
+      .sort({ createdAt: -1 });
+
+    return res.status(200).json({ success: true, invitations });
+  } catch (error) {
+    console.error("Get user invitations error:", error.message);
+    return res.status(500).json({
+      success: false,
+      message: "Unable to fetch invitations.",
+    });
+  }
+});
+
+// Respond to an invitation directly by invitationId
+app.post(
+  "/api/invitations/:invitationId/respond",
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const { action } = req.body;
+
+      if (action !== "accept" && action !== "reject") {
+        return res.status(400).json({
+          success: false,
+          message: "Action must be 'accept' or 'reject'.",
+        });
+      }
+
+      const invitation = await Invitation.findById(req.params.invitationId).populate(
+        "project"
+      );
+      if (!invitation) {
+        return res.status(404).json({
+          success: false,
+          message: "Invitation not found.",
+        });
+      }
+
+      if (invitation.invitedUser.toString() !== req.userId.toString()) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not allowed to respond to this invitation.",
+        });
+      }
+
+      if (invitation.status.toLowerCase() !== "pending") {
+        return res.status(400).json({
+          success: false,
+          message: `Invitation is already ${invitation.status}.`,
+        });
+      }
+
+      if (invitation.expiresAt && invitation.expiresAt < new Date()) {
+        invitation.status = "Expired";
+        await invitation.save();
+        return res.status(400).json({
+          success: false,
+          message: "This invitation has expired.",
+        });
+      }
+
+      invitation.status = action === "accept" ? "Accepted" : "Rejected";
+      invitation.respondedAt = new Date();
+      await invitation.save();
+
+      if (action === "accept" && invitation.project) {
+        const project = await Project.findById(invitation.project._id);
+        if (project) {
+          const alreadyMember =
+            project.createdBy.toString() === invitation.invitedUser.toString() ||
+            project.members.some(
+              (member) => member.user.toString() === invitation.invitedUser.toString()
+            );
+          if (!alreadyMember) {
+            project.members.push({
+              user: invitation.invitedUser,
+              role: invitation.role || "Member",
+            });
+            await project.save();
+          }
+        }
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: `Invitation ${action}ed successfully.`,
+        invitation,
+      });
+    } catch (error) {
+      console.error("Respond invitation error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to respond to invitation.",
+      });
+    }
+  }
+);
+
+// Revoke/cancel a pending invitation (sender only)
+app.delete(
+  "/api/invitations/:invitationId",
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const invitation = await Invitation.findById(req.params.invitationId);
+      if (!invitation) {
+        return res.status(404).json({
+          success: false,
+          message: "Invitation not found.",
+        });
+      }
+
+      if (invitation.invitedBy.toString() !== req.userId.toString()) {
+        return res.status(403).json({
+          success: false,
+          message: "Only the sender can revoke this invitation.",
+        });
+      }
+
+      if ((invitation.status || "").toLowerCase() !== "pending") {
+        return res.status(400).json({
+          success: false,
+          message: `Cannot revoke an invitation that is already ${invitation.status}.`,
+        });
+      }
+
+      await Invitation.findByIdAndDelete(req.params.invitationId);
+
+      return res.status(200).json({
+        success: true,
+        message: "Invitation revoked successfully.",
+      });
+    } catch (error) {
+      console.error("Revoke invitation error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to revoke invitation.",
+      });
+    }
+  }
+);
+
+// List invitations for a project. ?type=received (invited user) or sent (inviting user)
+app.get(
+  "/api/projects/:projectId/invitations",
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const { type = "received" } = req.query;
+
+      const project = await Project.findById(req.params.projectId);
+      if (!project) {
+        return res.status(404).json({
+          success: false,
+          message: "Project not found.",
+        });
+      }
+
+      // Received invitations are visible to the invited user even before they
+      // become a project member. Sent invitations require project membership.
+      if (type === "sent" && !checkProjectAccess(project, req.userId)) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not a member of this project.",
+        });
+      }
+
+      const filter = { project: req.params.projectId };
+      if (type === "sent") {
+        filter.invitedBy = req.userId;
+      } else {
+        filter.invitedUser = req.userId;
+      }
+
+      const invitations = await Invitation.find(filter)
+        .populate("project", "name description")
+        .populate("invitedBy", "name email")
+        .populate("invitedUser", "name email")
+        .sort({ createdAt: -1 });
+
+      return res.status(200).json({ success: true, invitations });
+    } catch (error) {
+      console.error("Get invitations error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to fetch invitations.",
+      });
+    }
+  }
+);
+
+// Invite a registered user to a project (owner only)
+app.post(
+  "/api/projects/:projectId/invitations",
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const { email, role } = req.body;
+
+      if (typeof email !== "string" || !email.trim()) {
+        return res.status(400).json({
+          success: false,
+          message: "User email is required.",
+        });
+      }
+
+      const normalizedEmail = email.trim().toLowerCase();
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(normalizedEmail)) {
+        return res.status(400).json({
+          success: false,
+          message: "Please enter a valid email address.",
+        });
+      }
+
+      const project = await Project.findById(req.params.projectId);
+      if (!project) {
+        return res.status(404).json({
+          success: false,
+          message: "Project not found.",
+        });
+      }
+
+      if (project.createdBy.toString() !== req.userId.toString()) {
+        return res.status(403).json({
+          success: false,
+          message: "Only the project owner can invite members.",
+        });
+      }
+
+      const invitedUser = await User.findOne({
+        email: normalizedEmail,
+      });
+      if (!invitedUser) {
+        return res.status(404).json({
+          success: false,
+          message: "No registered user found with this email.",
+        });
+      }
+
+      if (invitedUser._id.toString() === req.userId.toString()) {
+        return res.status(400).json({
+          success: false,
+          message: "You cannot invite yourself.",
+        });
+      }
+
+      const alreadyMember = project.members.some(
+        (member) => member.user.toString() === invitedUser._id.toString()
+      );
+      if (alreadyMember) {
+        return res.status(409).json({
+          success: false,
+          message: "This user is already a project member.",
+        });
+      }
+
+      // Clean up any expired pending invitation for this user/project
+      await Invitation.updateMany(
+        {
+          project: req.params.projectId,
+          invitedUser: invitedUser._id,
+          status: "Pending",
+          expiresAt: { $lt: new Date() },
+        },
+        { $set: { status: "Expired" } }
+      );
+
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+
+      const invitationRole = role && role === "Admin" ? "Admin" : "Member";
+
+      const invitation = await Invitation.create({
+        project: req.params.projectId,
+        invitedBy: req.userId,
+        invitedUser: invitedUser._id,
+        role: invitationRole,
+        status: "Pending",
+        expiresAt,
+      });
+
+      const populatedInvitation = await Invitation.findById(invitation._id)
+        .populate("project", "name description")
+        .populate("invitedBy", "name email")
+        .populate("invitedUser", "name email");
+
+      return res.status(201).json({
+        success: true,
+        message: "Invitation sent successfully.",
+        invitation: populatedInvitation,
+      });
+    } catch (error) {
+      if (error.code === 11000) {
+        return res.status(409).json({
+          success: false,
+          message: "A pending invitation for this user already exists.",
+        });
+      }
+      console.error("Create invitation error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to send invitation.",
+      });
+    }
+  }
+);
+
+// Accept or reject a pending invitation (invited user only)
+app.post(
+  "/api/projects/:projectId/invitations/:invitationId/respond",
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const { action } = req.body;
+
+      if (action !== "accept" && action !== "reject") {
+        return res.status(400).json({
+          success: false,
+          message: "Action must be 'accept' or 'reject'.",
+        });
+      }
+
+      const invitation = await Invitation.findById(req.params.invitationId).populate(
+        "project"
+      );
+      if (!invitation) {
+        return res.status(404).json({
+          success: false,
+          message: "Invitation not found.",
+        });
+      }
+
+      if (invitation.project._id.toString() !== req.params.projectId) {
+        return res.status(404).json({
+          success: false,
+          message: "Invitation does not belong to this project.",
+        });
+      }
+
+      if (invitation.invitedUser.toString() !== req.userId.toString()) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not allowed to respond to this invitation.",
+        });
+      }
+
+      if (invitation.status.toLowerCase() !== "pending") {
+        return res.status(400).json({
+          success: false,
+          message: `Invitation is already ${invitation.status}.`,
+        });
+      }
+
+      invitation.status = action === "accept" ? "Accepted" : "Rejected";
+      invitation.respondedAt = new Date();
+      await invitation.save();
+
+      if (action === "accept") {
+        const project = await Project.findById(req.params.projectId);
+        const alreadyMember = project.members.some(
+          (member) => member.user.toString() === invitation.invitedUser.toString()
+        );
+        if (!alreadyMember) {
+          project.members.push({
+            user: invitation.invitedUser,
+            role: invitation.role || "Member",
+          });
+          await project.save();
+        }
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: `Invitation ${action}ed successfully.`,
+        invitation,
+      });
+    } catch (error) {
+      console.error("Respond invitation error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to respond to invitation.",
+      });
+    }
+  }
+);
+
+// List files for a project
+app.get(
+  "/api/projects/:projectId/files",
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const project = await Project.findById(req.params.projectId);
+      if (!project) {
+        return res.status(404).json({
+          success: false,
+          message: "Project not found.",
+        });
+      }
+
+      if (!checkProjectAccess(project, req.userId)) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not a member of this project.",
+        });
+      }
+
+      const files = await File.find({ project: req.params.projectId }).sort({
+        createdAt: -1,
+      });
+
+      return res.status(200).json({ success: true, files });
+    } catch (error) {
+      console.error("Get files error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to fetch files.",
+      });
+    }
+  }
+);
+
+// Upload a file to a project
+app.post(
+  "/api/projects/:projectId/files",
+  authenticateToken,
+  (req, res, next) => {
+    upload.single("file")(req, res, (err) => {
+      if (err) {
+        if (err.code === "LIMIT_FILE_SIZE") {
+          return res.status(400).json({
+            success: false,
+            message: "File size must not exceed 10MB.",
+          });
+        }
+        return res.status(400).json({
+          success: false,
+          message: err.message || "Invalid file upload.",
+        });
+      }
+      next();
+    });
+  },
+  async (req, res) => {
+    try {
+      if (!req.file) {
+        return res.status(400).json({
+          success: false,
+          message: "No file uploaded.",
+        });
+      }
+
+      const project = await Project.findById(req.params.projectId);
+      if (!project) {
+        // Remove the orphaned uploaded file
+        fs.unlink(req.file.path, () => {});
+        return res.status(404).json({
+          success: false,
+          message: "Project not found.",
+        });
+      }
+
+      if (!checkProjectAccess(project, req.userId)) {
+        fs.unlink(req.file.path, () => {});
+        return res.status(403).json({
+          success: false,
+          message: "You are not a member of this project.",
+        });
+      }
+
+      const file = await File.create({
+        filename: req.file.filename,
+        originalName: req.file.originalname,
+        url: `/uploads/${req.file.filename}`,
+        type: fileTypeFromMime(req.file.mimetype, req.file.originalname),
+        project: req.params.projectId,
+        uploadedBy: req.userId,
+        size: req.file.size,
+        mimeType: req.file.mimetype || "application/octet-stream",
+      });
+
+      return res.status(201).json({
+        success: true,
+        message: "File uploaded successfully.",
+        file,
+      });
+    } catch (error) {
+      if (req.file) {
+        fs.unlink(req.file.path, () => {});
+      }
+      console.error("Upload file error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to upload file.",
+      });
+    }
+  }
+);
+
+// Delete a file from a project
+app.delete(
+  "/api/projects/:projectId/files/:fileId",
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const file = await File.findById(req.params.fileId);
+      if (!file) {
+        return res.status(404).json({
+          success: false,
+          message: "File not found.",
+        });
+      }
+
+      if (file.project.toString() !== req.params.projectId) {
+        return res.status(404).json({
+          success: false,
+          message: "File not found in this project.",
+        });
+      }
+
+      const project = await Project.findById(req.params.projectId);
+      if (!project || !checkProjectAccess(project, req.userId)) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not a member of this project.",
+        });
+      }
+
+      const isOwner = project.createdBy.toString() === req.userId.toString();
+      if (
+        !isOwner &&
+        file.uploadedBy.toString() !== req.userId.toString() &&
+        !project.members.some(
+          (member) => member.user.toString() === req.userId.toString()
+        )
+      ) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not allowed to delete this file.",
+        });
+      }
+
+      fs.unlink(path.join(uploadDir, file.filename), () => {});
+      await File.findByIdAndDelete(req.params.fileId);
+
+      return res.status(200).json({
+        success: true,
+        message: "File deleted successfully.",
+      });
+    } catch (error) {
+      console.error("Delete file error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to delete file.",
+      });
+    }
+  }
+);
+
+// Project analytics: real aggregated data from tasks, notes, and files
+app.get(
+  "/api/projects/:projectId/analytics",
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const project = await Project.findById(req.params.projectId);
+      if (!project) {
+        return res.status(404).json({
+          success: false,
+          message: "Project not found.",
+        });
+      }
+
+      if (!checkProjectAccess(project, req.userId)) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not a member of this project.",
+        });
+      }
+
+      let projectObjectId;
+      try {
+        projectObjectId = new mongoose.Types.ObjectId(req.params.projectId);
+      } catch (error) {
+        return res.status(400).json({
+          success: false,
+          message: "Invalid project ID.",
+        });
+      }
+
+      const [
+        totalTasks,
+        tasksByStatusRows,
+        totalNotes,
+        totalFiles,
+        sizeRows,
+        notesByUserRows,
+        filesByUserRows,
+        tasksByUserRows,
+      ] = await Promise.all([
+        Task.countDocuments({ project: projectObjectId }),
+        Task.aggregate([
+          { $match: { project: projectObjectId } },
+          { $group: { _id: "$status", count: { $sum: 1 } } },
+        ]),
+        Note.countDocuments({ project: projectObjectId }),
+        File.countDocuments({ project: projectObjectId }),
+        File.aggregate([
+          { $match: { project: projectObjectId } },
+          { $group: { _id: null, totalSize: { $sum: "$size" } } },
+        ]),
+        Note.aggregate([
+          { $match: { project: projectObjectId } },
+          { $group: { _id: "$createdBy", count: { $sum: 1 } } },
+        ]),
+        File.aggregate([
+          { $match: { project: projectObjectId } },
+          { $group: { _id: "$uploadedBy", count: { $sum: 1 } } },
+        ]),
+        Task.aggregate([
+          { $match: { project: projectObjectId } },
+          { $group: { _id: "$createdBy", count: { $sum: 1 } } },
+        ]),
+      ]);
+
+      const tasksByStatus = { Todo: 0, "In Progress": 0, Completed: 0 };
+      tasksByStatusRows.forEach((row) => {
+        tasksByStatus[row._id] = (tasksByStatus[row._id] || 0) + row.count;
+      });
+
+      const totalSize = (sizeRows[0] && sizeRows[0].totalSize) || 0;
+
+      // Build unique member list (owner + non-owner members)
+      const uniqueMemberIds = new Set([project.createdBy.toString()]);
+      project.members.forEach((m) => uniqueMemberIds.add(m.user.toString()));
+      const totalMembers = uniqueMemberIds.size;
+
+      // Build real contribution distribution per contributor
+      const contributorIds = new Set(uniqueMemberIds);
+      notesByUserRows.forEach((r) => r._id && contributorIds.add(r._id.toString()));
+      filesByUserRows.forEach((r) => r._id && contributorIds.add(r._id.toString()));
+      tasksByUserRows.forEach((r) => r._id && contributorIds.add(r._id.toString()));
+
+      const contributorUsers = await User.find({
+        _id: { $in: Array.from(contributorIds) },
+      }).select("name email _id");
+
+      const userMap = {};
+      contributorUsers.forEach((u) => {
+        userMap[u._id.toString()] = { name: u.name, email: u.email };
+      });
+
+      const contribMap = {};
+      contributorIds.forEach((uid) => {
+        const isOwner = uid === project.createdBy.toString();
+        const memberRecord = project.members.find((m) => m.user.toString() === uid);
+        contribMap[uid] = {
+          userId: uid,
+          name: userMap[uid]?.name || "Unknown User",
+          email: userMap[uid]?.email || "",
+          role: isOwner ? "Owner" : memberRecord?.role || "Member",
+          notesCount: 0,
+          filesCount: 0,
+          tasksCount: 0,
+          totalContributions: 0,
+        };
+      });
+
+      notesByUserRows.forEach((r) => {
+        if (r._id && contribMap[r._id.toString()]) {
+          contribMap[r._id.toString()].notesCount = r.count;
+        }
+      });
+      filesByUserRows.forEach((r) => {
+        if (r._id && contribMap[r._id.toString()]) {
+          contribMap[r._id.toString()].filesCount = r.count;
+        }
+      });
+      tasksByUserRows.forEach((r) => {
+        if (r._id && contribMap[r._id.toString()]) {
+          contribMap[r._id.toString()].tasksCount = r.count;
+        }
+      });
+
+      const memberContributions = Object.values(contribMap)
+        .map((c) => ({
+          ...c,
+          totalContributions: c.notesCount + c.filesCount + c.tasksCount,
+        }))
+        .sort((a, b) => b.totalContributions - a.totalContributions);
+
+      const [recentTasks, recentFiles, recentNotes] = await Promise.all([
+        Task.find({ project: projectObjectId })
+          .sort({ createdAt: -1 })
+          .limit(5)
+          .populate("assignedTo", "name email")
+          .populate("createdBy", "name email"),
+        File.find({ project: projectObjectId })
+          .sort({ createdAt: -1 })
+          .limit(5)
+          .populate("uploadedBy", "name email"),
+        Note.find({ project: projectObjectId })
+          .sort({ createdAt: -1 })
+          .limit(5)
+          .populate("createdBy", "name email"),
+      ]);
+
+      return res.status(200).json({
+        success: true,
+        analytics: {
+          totalMembers,
+          totalTasks,
+          tasksByStatus,
+          totalNotes,
+          totalFiles,
+          totalSize,
+          memberContributions,
+          recentTasks,
+          recentFiles,
+          recentNotes,
+        },
+      });
+    } catch (error) {
+      console.error("Get analytics error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to load project analytics.",
+      });
+    }
+  }
+);
+
+// Get project members with user details (owner + members)
+app.get(
+  "/api/projects/:projectId/members",
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const project = await Project.findById(req.params.projectId);
+      if (!project) {
+        return res.status(404).json({
+          success: false,
+          message: "Project not found.",
+        });
+      }
+
+      if (!checkProjectAccess(project, req.userId)) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not a member of this project.",
+        });
+      }
+
+      const owner = await User.findById(project.createdBy).select(
+        "name email _id"
+      );
+
+      const memberUserIds = project.members.map((m) => m.user);
+      const members = await User.find({
+        _id: { $in: memberUserIds },
+      }).select("name email _id");
+
+      const memberMap = {};
+      members.forEach((u) => {
+        memberMap[u._id.toString()] = { name: u.name, email: u.email };
+      });
+
+      const ownerId = project.createdBy.toString();
+      const seenUserIds = new Set([ownerId]);
+      const uniqueMembers = project.members.filter((m) => {
+        const uid = m.user.toString();
+        if (seenUserIds.has(uid)) return false;
+        seenUserIds.add(uid);
+        return true;
+      });
+
+      const enrichedMembers = [
+        {
+          user: ownerId,
+          name: owner ? owner.name : "Project Owner",
+          email: owner ? owner.email : "",
+          role: "Owner",
+          isOwner: true,
+        },
+        ...uniqueMembers.map((m) => ({
+          user: m.user.toString(),
+          name: memberMap[m.user.toString()]?.name || "Unknown User",
+          email: memberMap[m.user.toString()]?.email || "",
+          role: m.role || "Member",
+          isOwner: false,
+          joinedAt: m.joinedAt,
+        })),
+      ];
+
+      return res.status(200).json({
+        success: true,
+        members: enrichedMembers,
+        owner: project.createdBy.toString(),
+      });
+    } catch (error) {
+      console.error("Get members error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to load project members.",
+      });
+    }
+  }
+);
+
+// Toggle public sharing for a project (owner only)
+app.patch(
+  "/api/projects/:projectId/share",
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const { isPublic } = req.body;
+
+      const project = await Project.findById(req.params.projectId);
+      if (!project) {
+        return res.status(404).json({
+          success: false,
+          message: "Project not found.",
+        });
+      }
+
+      if (project.createdBy.toString() !== req.userId.toString()) {
+        return res.status(403).json({
+          success: false,
+          message: "Only the project owner can toggle public sharing.",
+        });
+      }
+
+      const update = { isPublic: isPublic === true };
+
+      if (isPublic === true && !project.shareToken) {
+        const crypto = require("crypto");
+        update.shareToken = crypto.randomBytes(16).toString("hex");
+      }
+
+      if (isPublic === false) {
+        update.shareToken = null;
+      }
+
+      const updated = await Project.findByIdAndUpdate(
+        req.params.projectId,
+        update,
+        { new: true }
+      );
+
+      return res.status(200).json({
+        success: true,
+        message: `Public sharing ${isPublic === true ? "enabled" : "disabled"}.`,
+        project: {
+          id: updated._id,
+          isPublic: updated.isPublic,
+          shareToken: updated.shareToken,
+        },
+      });
+    } catch (error) {
+      console.error("Toggle share error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to toggle public sharing.",
+      });
+    }
+  }
+);
+
+// Access a publicly shared project (no auth required)
+app.get(
+  "/api/projects/share/:shareToken",
+  async (req, res) => {
+    try {
+      const project = await Project.findOne({
+        shareToken: req.params.shareToken,
+        isPublic: true,
+      }).select("name description status createdAt updatedAt");
+
+      if (!project) {
+        return res.status(404).json({
+          success: false,
+          message: "Shared project not found or not public.",
+        });
+      }
+
+      return res.status(200).json({ success: true, project });
+    } catch (error) {
+      console.error("Get shared project error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to load shared project.",
+      });
+    }
+  }
+);
+
+// Generate README using Gemini AI
+app.post(
+  "/api/projects/:projectId/readme/generate",
+  authenticateToken,
+  async (req, res) => {
+    try {
+      const project = await Project.findById(req.params.projectId);
+      if (!project) {
+        return res.status(404).json({
+          success: false,
+          message: "Project not found.",
+        });
+      }
+
+      if (!checkProjectAccess(project, req.userId)) {
+        return res.status(403).json({
+          success: false,
+          message: "You are not a member of this project.",
+        });
+      }
+
+      const apiKey = process.env.GEMINI_API_KEY;
+      if (!apiKey || apiKey.includes("your_api_key") || apiKey.includes("placeholder")) {
+        return res.status(503).json({
+          success: false,
+          message: "Gemini AI is not configured. Please set GEMINI_API_KEY in backend/.env.",
+        });
+      }
+
+      const [projectNotes, projectFiles] = await Promise.all([
+        Note.find({ project: project._id }).select("title").limit(10),
+        File.find({ project: project._id }).select("originalName type").limit(15),
+      ]);
+
+      const noteTitles = projectNotes.map((n) => n.title).filter(Boolean);
+      const fileNames = projectFiles.map((f) => `${f.originalName} (${f.type})`).filter(Boolean);
+      const memberCount = 1 + project.members.length;
+
+      const prompt = `Generate a professional README.md for a software project using its actual details below:
+Project Name: ${project.name}
+Description: ${project.description || "No description provided"}
+Status: ${project.status || "Planning"}
+Team Size: ${memberCount} member(s)
+Documentation Notes: ${noteTitles.length ? noteTitles.join(", ") : "None yet"}
+Project Files: ${fileNames.length ? fileNames.join(", ") : "None yet"}
+
+Include:
+1. Project title and description
+2. Table of contents
+3. Features & Overview (based on the actual description, notes, and files)
+4. Installation instructions
+5. Usage examples
+6. Project structure
+7. Contributing guidelines
+8. License section
+
+Return clean Markdown directly without wrapping the whole document in outer code fences.`;
+
+      const modelsToTry = ["gemini-2.5-flash", "gemini-2.0-flash"];
+      let geminiResponse = null;
+      let lastErrorText = "";
+
+      for (const model of modelsToTry) {
+        geminiResponse = await fetch(
+          `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${apiKey}`,
+          {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              contents: [
+                {
+                  parts: [{ text: prompt }],
+                },
+              ],
+              generationConfig: {
+                temperature: 0.7,
+                maxOutputTokens: 2048,
+              },
+            }),
+          }
+        );
+
+        if (geminiResponse.ok) break;
+        lastErrorText = await geminiResponse.text();
+        if (geminiResponse.status !== 404) break;
+      }
+
+      if (!geminiResponse || !geminiResponse.ok) {
+        console.error("Gemini API error:", lastErrorText);
+        let clientMessage = "Failed to generate README via Gemini AI.";
+        try {
+          const parsed = JSON.parse(lastErrorText);
+          if (parsed?.error?.message) {
+            clientMessage = `Gemini AI error: ${parsed.error.message}`;
+          }
+        } catch {
+          // ignore parse error
+        }
+        return res.status(502).json({
+          success: false,
+          message: clientMessage,
+        });
+      }
+
+      const geminiData = await geminiResponse.json();
+      const readmeContent =
+        geminiData.candidates?.[0]?.content?.parts?.[0]?.text || "";
+
+      if (!readmeContent) {
+        return res.status(500).json({
+          success: false,
+          message: "Gemini AI returned no content.",
+        });
+      }
+
+      return res.status(200).json({
+        success: true,
+        message: "README generated successfully.",
+        readme: readmeContent,
+        projectName: project.name,
+      });
+    } catch (error) {
+      console.error("Generate README error:", error.message);
+      return res.status(500).json({
+        success: false,
+        message: "Unable to generate README.",
+      });
+    }
+  }
+);
+
+// JSON 404 handler for unmatched /api routes (prevents HTML <!DOCTYPE> responses)
+app.use("/api", (req, res) => {
+  res.status(404).json({
+    success: false,
+    message: `API endpoint not found: ${req.method} ${req.originalUrl}`,
+  });
+});
+
+// Global JSON error handler
+app.use((err, req, res, next) => {
+  console.error("Unhandled server error:", err.message);
+  if (res.headersSent) {
+    return next(err);
+  }
+  return res.status(err.status || 500).json({
+    success: false,
+    message: err.message || "Internal server error.",
+  });
 });
 
 startServer();

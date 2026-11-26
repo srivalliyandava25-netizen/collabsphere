@@ -1,0 +1,535 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import { API_URL, parseJsonResponse } from "../utils/api";
+
+const MAX_FILE_SIZE = 10 * 1024 * 1024;
+
+const ALLOWED_EXTENSIONS = new Set([
+  ".js", ".jsx", ".ts", ".tsx", ".py", ".java", ".go", ".c", ".h", ".cpp",
+  ".css", ".html", ".md", ".json", ".xml", ".txt", ".csv", ".rtf",
+  ".pdf", ".doc", ".docx", ".odt", ".xls", ".xlsx", ".ppt", ".pptx",
+  ".jpg", ".jpeg", ".png", ".gif", ".webp", ".svg",
+]);
+
+const ALLOWED_MIME_TYPES = new Set([
+  "text/javascript",
+  "text/typescript",
+  "text/python",
+  "text/x-python",
+  "text/xml",
+  "text/x-java",
+  "text/x-java-source",
+  "text/x-go",
+  "text/x-c",
+  "text/x-c++src",
+  "text/plain",
+  "text/markdown",
+  "text/css",
+  "text/html",
+  "text/csv",
+  "application/javascript",
+  "application/typescript",
+  "application/json",
+  "application/xml",
+  "application/pdf",
+  "application/rtf",
+  "image/jpeg",
+  "image/png",
+  "image/gif",
+  "image/webp",
+  "image/svg+xml",
+  "application/msword",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.oasis.opendocument.text",
+  "application/vnd.ms-excel",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  "application/vnd.ms-powerpoint",
+  "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+]);
+
+function formatFileSize(bytes) {
+  if (!bytes || bytes <= 0) return "0 B";
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function getFileExtension(filename = "") {
+  const idx = filename.lastIndexOf(".");
+  return idx >= 0 ? filename.slice(idx).toLowerCase() : "";
+}
+
+function FileStorage({ selectedProject }) {
+  const [files, setFiles] = useState([]);
+  const [uploading, setUploading] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [selectedFilter, setSelectedFilter] = useState("all");
+  const [loading, setLoading] = useState(true);
+  const [error, setError] = useState(null);
+  const [message, setMessage] = useState("");
+  const fileInputRef = useRef(null);
+
+  const validateFile = (file) => {
+    if (!file) return "No file selected.";
+    const ext = getFileExtension(file.name);
+    if (!ALLOWED_MIME_TYPES.has(file.type) && !ALLOWED_EXTENSIONS.has(ext)) {
+      return "Unsupported file type. Allowed: code, images, PDF, and office documents.";
+    }
+    if (file.size > MAX_FILE_SIZE) {
+      return "File size must not exceed 10MB.";
+    }
+    return null;
+  };
+
+  async function fetchFiles() {
+    if (!selectedProject?._id) {
+      setFiles([]);
+      setLoading(false);
+      setError(null);
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/projects/${selectedProject._id}/files`,
+        {
+          headers: {
+            Authorization: `Bearer ${localStorage.getItem("collabsphereToken")}`,
+          },
+        }
+      );
+
+      const data = await parseJsonResponse(response);
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to load files.");
+      }
+
+      const sorted = (data.files || []).sort(
+        (a, b) => new Date(b.createdAt) - new Date(a.createdAt)
+      );
+      setFiles(sorted);
+    } catch (err) {
+      console.error("Get files error:", err);
+      setError(err.message || "Unable to load files.");
+    } finally {
+      setLoading(false);
+    }
+  }
+
+  useEffect(() => {
+    setMessage("");
+    setError(null);
+    fetchFiles();
+  }, [selectedProject?._id]);
+
+  const filteredFiles = useMemo(() => {
+    const query = searchQuery.trim().toLowerCase();
+    return files.filter((file) => {
+      const matchesType =
+        selectedFilter === "all" || file.type === selectedFilter;
+      const matchesQuery =
+        !query ||
+        (file.originalName || "").toLowerCase().includes(query) ||
+        (file.filename || "").toLowerCase().includes(query);
+      return matchesType && matchesQuery;
+    });
+  }, [files, searchQuery, selectedFilter]);
+
+  async function uploadFile(file) {
+    if (!file || !selectedProject?._id) return;
+
+    const validationError = validateFile(file);
+    if (validationError) {
+      setError(validationError);
+      setMessage("");
+      return;
+    }
+
+    setMessage("");
+    setError(null);
+    setUploading(true);
+
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+
+      const response = await fetch(
+        `${API_URL}/api/projects/${selectedProject._id}/files`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${localStorage.getItem("collabsphereToken")}`,
+          },
+          body: formData,
+        }
+      );
+
+      const data = await parseJsonResponse(response);
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to upload file.");
+      }
+
+      setMessage(`Uploaded "${file.name}" successfully.`);
+      await fetchFiles();
+    } catch (err) {
+      console.error("Upload file error:", err);
+      setError(err.message || "Unable to upload file.");
+    } finally {
+      setUploading(false);
+      if (fileInputRef.current) {
+        fileInputRef.current.value = "";
+      }
+    }
+  }
+
+  const handleFileChange = async (event) => {
+    const file = event.target.files?.[0];
+    if (file) {
+      await uploadFile(file);
+    }
+  };
+
+  const handleDragOver = (event) => {
+    event.preventDefault();
+    if (!uploading) setIsDragging(true);
+  };
+
+  const handleDragLeave = (event) => {
+    event.preventDefault();
+    setIsDragging(false);
+  };
+
+  const handleDrop = async (event) => {
+    event.preventDefault();
+    setIsDragging(false);
+    if (uploading) return;
+    const file = event.dataTransfer.files?.[0];
+    if (file) {
+      await uploadFile(file);
+    }
+  };
+
+  async function handleDownload(file) {
+    const fileUrl = `${API_URL}${file.url}`;
+    try {
+      const response = await fetch(fileUrl);
+      if (!response.ok) throw new Error("Download failed");
+      const blob = await response.blob();
+      const blobUrl = window.URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = blobUrl;
+      link.download = file.originalName || file.filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.URL.revokeObjectURL(blobUrl);
+    } catch {
+      window.open(fileUrl, "_blank", "noopener,noreferrer");
+    }
+  }
+
+  async function handleDelete(file) {
+    const confirmed = window.confirm(
+      `Are you sure you want to delete "${file.originalName}"?`
+    );
+
+    if (!confirmed) return;
+
+    setError(null);
+    setMessage("");
+
+    try {
+      const response = await fetch(
+        `${API_URL}/api/projects/${selectedProject._id}/files/${file._id}`,
+        {
+          method: "DELETE",
+          headers: {
+            Authorization: `Bearer ${localStorage.getItem("collabsphereToken")}`,
+          },
+        }
+      );
+
+      const data = await parseJsonResponse(response);
+
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to delete file.");
+      }
+
+      setMessage(`Deleted "${file.originalName}".`);
+      await fetchFiles();
+    } catch (err) {
+      console.error("Delete file error:", err);
+      setError(err.message || "Unable to delete file.");
+    }
+  }
+
+  if (!selectedProject?._id) {
+    return (
+      <div className="file-storage-page">
+        <div className="workspace-empty-state">
+          <div className="empty-state-icon">▣</div>
+          <h2>No project selected</h2>
+          <p>Select a project from your workspace to manage its files.</p>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="file-storage-page">
+      <header className="file-storage-header">
+        <p className="section-eyebrow">PROJECT ASSETS</p>
+        <h1>
+          <svg
+            className="cloud-upload-icon"
+            width="24"
+            height="24"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
+            <polyline points="17 8 12 3 7 8" />
+            <line x1="12" y1="3" x2="12" y2="15" />
+          </svg>
+          {selectedProject.name} — File Storage
+        </h1>
+        <p>Store code files, design assets, and documents securely.</p>
+      </header>
+
+      <div
+        className={`file-dropzone ${isDragging ? "dragging" : ""} ${uploading ? "uploading" : ""}`}
+        onDragOver={handleDragOver}
+        onDragLeave={handleDragLeave}
+        onDrop={handleDrop}
+        onClick={() => !uploading && fileInputRef.current?.click()}
+        role="button"
+        tabIndex={0}
+        onKeyDown={(e) => {
+          if ((e.key === "Enter" || e.key === " ") && !uploading) {
+            e.preventDefault();
+            fileInputRef.current?.click();
+          }
+        }}
+      >
+        <div className="dropzone-icon">⬆</div>
+        <div className="dropzone-text">
+          <strong>
+            {uploading
+              ? "Uploading file..."
+              : isDragging
+                ? "Drop file to upload"
+                : "Drag and drop a file here, or click to browse"}
+          </strong>
+          <span>
+            Supports code, images, PDFs, and office documents up to 10 MB
+          </span>
+        </div>
+      </div>
+
+      <div className="file-toolbar">
+        <div className="filter-tabs">
+          {[
+            { id: "all", label: "All" },
+            { id: "code", label: "Code" },
+            { id: "image", label: "Images" },
+            { id: "document", label: "Docs" },
+            { id: "other", label: "Other" },
+          ].map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              className={`filter-tab ${selectedFilter === tab.id ? "active" : ""}`}
+              onClick={() => setSelectedFilter(tab.id)}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="search-box">
+          <svg
+            width="16"
+            height="16"
+            viewBox="0 0 24 24"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          >
+            <circle cx="11" cy="11" r="8" />
+            <line x1="21" y1="21" x2="16.65" y2="16.65" />
+          </svg>
+          <input
+            type="text"
+            placeholder="Search files..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            disabled={uploading}
+          />
+        </div>
+
+        <button
+          type="button"
+          className="upload-btn"
+          disabled={uploading}
+          onClick={() => fileInputRef.current?.click()}
+        >
+          {uploading ? "Uploading..." : "+ Upload File"}
+        </button>
+
+        <input
+          ref={fileInputRef}
+          type="file"
+          id="file-input"
+          accept=".js,.jsx,.ts,.tsx,.py,.java,.go,.c,.cpp,.h,.css,.html,.md,.json,.xml,.txt,.csv,.rtf,.pdf,.doc,.docx,.odt,.xls,.xlsx,.ppt,.pptx,.png,.jpg,.jpeg,.gif,.webp,.svg"
+          style={{ display: "none" }}
+          onChange={handleFileChange}
+        />
+      </div>
+
+      {error && <div className="error-state" role="alert">{error}</div>}
+      {message && <div className="success-state" role="status">{message}</div>}
+
+      <section className="files-section">
+        {loading ? (
+          <div className="loading-state">Loading files...</div>
+        ) : filteredFiles.length === 0 ? (
+          <div className="workspace-empty-state">
+            <div className="empty-state-icon">
+              {selectedFilter === "code"
+                ? "⌘"
+                : selectedFilter === "image"
+                  ? "🖼️"
+                  : selectedFilter === "document"
+                    ? "📄"
+                    : "📦"}
+            </div>
+            <h3>No files found</h3>
+            <p>
+              {files.length === 0
+                ? "Upload your first file to this project using the button or dropzone above."
+                : "No files match your current search or filter."}
+            </p>
+          </div>
+        ) : (
+          <div className="files-grid">
+            {filteredFiles.map((file) => (
+              <div key={file._id} className="file-card">
+                <div className={`file-icon ${file.type}`}>
+                  {file.type === "code"
+                    ? "</>"
+                    : file.type === "image"
+                      ? "🖼️"
+                      : file.type === "document"
+                        ? "📄"
+                        : "📦"}
+                </div>
+                <div className="file-info">
+                  <div className="file-name" title={file.originalName}>
+                    {file.originalName}
+                  </div>
+                  <div className="file-meta">
+                    <span className="file-type">{file.type}</span>
+                    <span>{formatFileSize(file.size)}</span>
+                  </div>
+                  {file.createdAt && (
+                    <div className="file-date">
+                      Uploaded {new Date(file.createdAt).toLocaleDateString()}
+                    </div>
+                  )}
+                </div>
+                <div className="file-actions">
+                  <button
+                    type="button"
+                    className="view-btn"
+                    onClick={() =>
+                      window.open(
+                        `${API_URL}${file.url}`,
+                        "_blank",
+                        "noopener,noreferrer"
+                      )
+                    }
+                    title="View file"
+                    aria-label={`View ${file.originalName}`}
+                  >
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z" />
+                      <circle cx="12" cy="12" r="3" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="view-btn"
+                    onClick={() => handleDownload(file)}
+                    title="Download file"
+                    aria-label={`Download ${file.originalName}`}
+                  >
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
+                      <polyline points="7 10 12 15 17 10" />
+                      <line x1="12" y1="15" x2="12" y2="3" />
+                    </svg>
+                  </button>
+                  <button
+                    type="button"
+                    className="delete-btn"
+                    onClick={() => handleDelete(file)}
+                    title="Delete file"
+                    aria-label={`Delete ${file.originalName}`}
+                  >
+                    <svg
+                      width="16"
+                      height="16"
+                      viewBox="0 0 24 24"
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    >
+                      <polyline points="3 6 5 6 21 6" />
+                      <path d="M19 6l-1 14a2 2 0 01-2 2H8a2 2 0 01-2-2L5 6" />
+                      <path d="M10 11v6" />
+                      <path d="M14 11v6" />
+                      <path d="M9 6V4a1 1 0 011-1h4a1 1 0 011 1v2" />
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+    </div>
+  );
+}
+
+export default FileStorage;
