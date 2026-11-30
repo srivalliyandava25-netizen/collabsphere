@@ -1,7 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import ReactMarkdown from "react-markdown";
 import { API_URL, parseJsonResponse } from "../utils/api";
 
 const MAX_FILE_SIZE = 10 * 1024 * 1024;
+const MAX_EXPLAIN_LENGTH = 40000;
+const IMAGE_EXTENSIONS = new Set([".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg"]);
+const SOURCE_CODE_EXTENSIONS = new Set([
+  ".js", ".jsx", ".ts", ".tsx", ".py", ".java", ".go", ".c", ".h", ".cpp",
+  ".css", ".html",
+]);
+const TEXT_PREVIEW_EXTENSIONS = new Set([
+  ...SOURCE_CODE_EXTENSIONS,
+  ".md", ".json", ".xml", ".txt", ".csv", ".yaml", ".yml",
+]);
 
 const ALLOWED_EXTENSIONS = new Set([
   ".js", ".jsx", ".ts", ".tsx", ".py", ".java", ".go", ".c", ".h", ".cpp",
@@ -58,6 +69,25 @@ function getFileExtension(filename = "") {
   return idx >= 0 ? filename.slice(idx).toLowerCase() : "";
 }
 
+function getPreviewType(file) {
+  const extension = getFileExtension(file.originalName || file.filename);
+  const mimeType = (file.mimeType || "").toLowerCase();
+  if (mimeType.startsWith("image/") || IMAGE_EXTENSIONS.has(extension)) {
+    return "image";
+  }
+  if (mimeType === "application/pdf" || extension === ".pdf") {
+    return "pdf";
+  }
+  if (
+    TEXT_PREVIEW_EXTENSIONS.has(extension) ||
+    mimeType.startsWith("text/") ||
+    ["application/json", "application/javascript", "application/xml"].includes(mimeType)
+  ) {
+    return "text";
+  }
+  return null;
+}
+
 function FileStorage({ selectedProject }) {
   const [files, setFiles] = useState([]);
   const [uploading, setUploading] = useState(false);
@@ -67,6 +97,7 @@ function FileStorage({ selectedProject }) {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState(null);
   const [message, setMessage] = useState("");
+  const [preview, setPreview] = useState(null);
   const fileInputRef = useRef(null);
 
   const validateFile = (file) => {
@@ -123,6 +154,7 @@ function FileStorage({ selectedProject }) {
   useEffect(() => {
     setMessage("");
     setError(null);
+    setPreview(null);
     fetchFiles();
   }, [selectedProject?._id]);
 
@@ -213,6 +245,122 @@ function FileStorage({ selectedProject }) {
       await uploadFile(file);
     }
   };
+
+  async function handlePreview(file) {
+    const kind = getPreviewType(file);
+    if (!kind) {
+      window.open(`${API_URL}${file.url}`, "_blank", "noopener,noreferrer");
+      return;
+    }
+
+    setPreview({
+      file,
+      kind,
+      content: "",
+      loading: kind === "text",
+      error: "",
+      aiResult: "",
+      aiError: "",
+      aiLoading: false,
+    });
+
+    if (kind !== "text") return;
+
+    try {
+      const response = await fetch(`${API_URL}${file.url}`);
+      if (!response.ok) throw new Error("Unable to load this file preview.");
+      const content = await response.text();
+      setPreview((current) =>
+        current?.file._id === file._id
+          ? { ...current, content, loading: false }
+          : current
+      );
+    } catch (previewError) {
+      setPreview((current) =>
+        current?.file._id === file._id
+          ? {
+              ...current,
+              loading: false,
+              error: previewError.message || "Unable to load this file preview.",
+            }
+          : current
+      );
+    }
+  }
+
+  async function explainPreviewCode() {
+    if (
+      !preview ||
+      preview.kind !== "text" ||
+      !SOURCE_CODE_EXTENSIONS.has(
+        getFileExtension(preview.file.originalName || preview.file.filename)
+      )
+    ) {
+      return;
+    }
+
+    if (preview.content.length > MAX_EXPLAIN_LENGTH) {
+      setPreview((current) => ({
+        ...current,
+        aiError: `Code files must be ${MAX_EXPLAIN_LENGTH.toLocaleString()} characters or fewer to explain.`,
+      }));
+      return;
+    }
+
+    const token = localStorage.getItem("collabsphereToken");
+    if (!token) {
+      setPreview((current) => ({
+        ...current,
+        aiError: "Please log in again to use Explain This Code.",
+      }));
+      return;
+    }
+
+    const fileId = preview.file._id;
+    setPreview((current) => ({
+      ...current,
+      aiLoading: true,
+      aiResult: "",
+      aiError: "",
+    }));
+
+    try {
+      const response = await fetch(`${API_URL}/api/gemini/explain`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          projectId: selectedProject._id,
+          content: preview.content,
+          title: preview.file.originalName || preview.file.filename,
+        }),
+      });
+      const data = await parseJsonResponse(response);
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to explain this code.");
+      }
+      if (typeof data.result !== "string" || !data.result.trim()) {
+        throw new Error("Gemini returned no explanation.");
+      }
+      setPreview((current) =>
+        current?.file._id === fileId
+          ? { ...current, aiLoading: false, aiResult: data.result }
+          : current
+      );
+    } catch (explainError) {
+      setPreview((current) =>
+        current?.file._id === fileId
+          ? {
+              ...current,
+              aiLoading: false,
+              aiError: explainError.message || "Unable to explain this code.",
+            }
+          : current
+      );
+    }
+  }
 
   async function handleDownload(file) {
     const fileUrl = `${API_URL}${file.url}`;
@@ -452,13 +600,7 @@ function FileStorage({ selectedProject }) {
                   <button
                     type="button"
                     className="view-btn"
-                    onClick={() =>
-                      window.open(
-                        `${API_URL}${file.url}`,
-                        "_blank",
-                        "noopener,noreferrer"
-                      )
-                    }
+                    onClick={() => handlePreview(file)}
                     title="View file"
                     aria-label={`View ${file.originalName}`}
                   >
@@ -528,6 +670,79 @@ function FileStorage({ selectedProject }) {
           </div>
         )}
       </section>
+
+      {preview && (
+        <div
+          className="file-preview-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setPreview(null);
+          }}
+        >
+          <section
+            className="file-preview-dialog"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="file-preview-title"
+          >
+            <header className="file-preview-header">
+              <h2 id="file-preview-title">{preview.file.originalName}</h2>
+              <button type="button" onClick={() => setPreview(null)}>
+                Close
+              </button>
+            </header>
+
+            {preview.kind === "image" ? (
+              <div className="file-image-preview">
+                <img
+                  src={`${API_URL}${preview.file.url}`}
+                  alt={preview.file.originalName}
+                />
+              </div>
+            ) : preview.kind === "pdf" ? (
+              <iframe
+                className="file-pdf-preview"
+                src={`${API_URL}${preview.file.url}`}
+                title={`PDF preview: ${preview.file.originalName}`}
+              >
+                <p>Your browser does not support embedded PDF previews.</p>
+              </iframe>
+            ) : preview.loading ? (
+              <p className="loading-state">Loading preview...</p>
+            ) : preview.error ? (
+              <p className="error-state" role="alert">{preview.error}</p>
+            ) : (
+              <>
+                <pre className="file-text-preview">{preview.content}</pre>
+                {SOURCE_CODE_EXTENSIONS.has(
+                  getFileExtension(preview.file.originalName || preview.file.filename)
+                ) && (
+                  <div className="file-ai-actions">
+                    <button
+                      type="button"
+                      className="edit-project-btn"
+                      onClick={explainPreviewCode}
+                      disabled={preview.aiLoading}
+                    >
+                      {preview.aiLoading ? "Explaining..." : "Explain This Code"}
+                    </button>
+                    {preview.aiLoading && (
+                      <p className="loading-state">Getting a response from Gemini...</p>
+                    )}
+                    {preview.aiError && (
+                      <p className="error-state" role="alert">{preview.aiError}</p>
+                    )}
+                    {preview.aiResult && (
+                      <div className="markdown-preview file-ai-result">
+                        <ReactMarkdown>{preview.aiResult}</ReactMarkdown>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
+          </section>
+        </div>
+      )}
     </div>
   );
 }

@@ -1,5 +1,8 @@
 import { useEffect, useState } from "react";
 import ReactMarkdown from "react-markdown";
+import MDEditor from "@uiw/react-md-editor";
+import "@uiw/react-md-editor/markdown-editor.css";
+import "@uiw/react-markdown-preview/markdown.css";
 import FileStorage from "./FileStorage";
 import Invitations from "./Invitations";
 import Analytics from "./Analytics";
@@ -82,6 +85,7 @@ function Projects({
   const [shareInfo, setShareInfo] = useState(null);
   const [shareLoading, setShareLoading] = useState(false);
   const [shareMessage, setShareMessage] = useState("");
+  const [noteAi, setNoteAi] = useState(null);
 
   const selectedProject =
     projects.find((project) => project._id === selectedProjectId) ||
@@ -96,6 +100,64 @@ function Projects({
   const isCurrentUserOwner = Boolean(
     currentUserId && ownerId && ownerId.toString() === currentUserId.toString()
   );
+
+  async function handleNoteAi(action, note) {
+    const token = localStorage.getItem("collabsphereToken");
+    if (!selectedProject?._id || !token) {
+      setNoteAi({
+        noteId: note._id,
+        title: note.title,
+        action,
+        error: "Please log in and select a project before using the AI assistant.",
+      });
+      return;
+    }
+
+    setNoteAi({
+      noteId: note._id,
+      title: note.title,
+      action,
+      loading: true,
+      result: "",
+      error: "",
+    });
+
+    try {
+      const response = await fetch(`${API_URL}/api/gemini/${action}`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          projectId: selectedProject._id,
+          content: note.content || "",
+          title: note.title || "",
+        }),
+      });
+      const data = await parseJsonResponse(response);
+      if (!response.ok) {
+        throw new Error(data.message || "Unable to get AI assistance.");
+      }
+      if (typeof data.result !== "string" || !data.result.trim()) {
+        throw new Error("Gemini returned no result.");
+      }
+      setNoteAi({
+        noteId: note._id,
+        title: note.title,
+        action,
+        result: data.result,
+        error: "",
+      });
+    } catch (error) {
+      setNoteAi({
+        noteId: note._id,
+        title: note.title,
+        action,
+        error: error.message || "Unable to get AI assistance.",
+      });
+    }
+  }
 
   useEffect(() => {
     if (!projects.length) {
@@ -1103,27 +1165,24 @@ function Projects({
 
         <label htmlFor="note-content">Note Content</label>
         <div className="markdown-editor-layout">
-  <div className="markdown-editor">
-    <h3>Write Markdown</h3>
-
-    <textarea
-      id="note-content"
-      value={noteContent}
-      onChange={(event) => setNoteContent(event.target.value)}
-      placeholder={"# Project Overview\n\nWrite your notes here..."}
-      rows={12}
-      required
-    />
-  </div>
-
-  <div className="markdown-preview">
-    <h3>Live Preview</h3>
-
-    <ReactMarkdown>
-      {noteContent || "Your Markdown preview will appear here..."}
-    </ReactMarkdown>
-  </div>
-</div>
+          <div className="markdown-editor">
+            <h3>Write Markdown</h3>
+            <div data-color-mode="light">
+              <MDEditor
+                value={noteContent}
+                onChange={(value) => setNoteContent(value || "")}
+                preview="live"
+                height={320}
+                textareaProps={{
+                  id: "note-content",
+                  required: true,
+                  placeholder: "# Project Overview\n\nWrite your notes here...",
+                  "aria-label": "Note Content",
+                }}
+              />
+            </div>
+          </div>
+        </div>
 
         {noteMessage && <p>{noteMessage}</p>}
 
@@ -1165,6 +1224,26 @@ function Projects({
 
               <button
                 type="button"
+                disabled={Boolean(noteAi?.loading)}
+                onClick={() => handleNoteAi("explain", note)}
+              >
+                {noteAi?.loading && noteAi.noteId === note._id && noteAi.action === "explain"
+                  ? "Explaining..."
+                  : "Explain This Note"}
+              </button>
+
+              <button
+                type="button"
+                disabled={Boolean(noteAi?.loading)}
+                onClick={() => handleNoteAi("docs", note)}
+              >
+                {noteAi?.loading && noteAi.noteId === note._id && noteAi.action === "docs"
+                  ? "Reviewing..."
+                  : "Suggest Improvements"}
+              </button>
+
+              <button
+                type="button"
                 onClick={() => handleEditNote(note)}
               >
                 Edit
@@ -1180,6 +1259,31 @@ function Projects({
           ))
         )}
       </div>
+
+      {noteAi && (
+        <section className="note-ai-result" aria-live="polite">
+          <div className="note-ai-result-header">
+            <h3>
+              {noteAi.action === "explain"
+                ? "Note explanation"
+                : "Suggested improvements"}
+              {noteAi.title ? ` — ${noteAi.title}` : ""}
+            </h3>
+            <button type="button" onClick={() => setNoteAi(null)}>
+              Close
+            </button>
+          </div>
+          {noteAi.loading ? (
+            <p className="loading-state">Getting a response from Gemini...</p>
+          ) : noteAi.error ? (
+            <p className="error-state" role="alert">{noteAi.error}</p>
+          ) : (
+            <div className="markdown-preview">
+              <ReactMarkdown>{noteAi.result}</ReactMarkdown>
+            </div>
+          )}
+        </section>
+      )}
     </section>
   </div>
 )}
